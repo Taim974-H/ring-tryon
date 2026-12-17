@@ -42,7 +42,7 @@ let vw=0,vh=0,sc=1,ox=0,oy=0;
 let mask2,mtmp,shade,hd;            // hand mask, brightness, hand surface depth (toward camera)
 let pa,pox,poy,pvx,pvy,pjx,pjy;
 let state='start',facing=mobile?'environment':'user',mirror=!mobile,stream=null;
-let hands=null,handsBusy=false,pending=null,resT=0,fresh=null;
+let hands=null,handsBusy=false,pending=null,resT=0,fresh=null,sendT=0,stalls=0,lastVT=-1,vtT=0,restarting=false,noHandMsg=false;
 const HS={};                         // label -> {hs,k,t,pinch,just}
 let t0=performance.now(),last=t0;
 
@@ -118,14 +118,17 @@ function snapshot(){
   pctx.setTransform(1,0,0,1,0,0);
   return pctx.getImageData(0,0,GW,GH).data;
 }
-async function initHands(){
-  if(hands||typeof Hands==='undefined')return;
+async function initHands(force){
+  if((hands&&!force)||typeof Hands==='undefined')return;
+  if(hands){try{hands.close()}catch(e){}}
+  handsBusy=false;
   hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
-  hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.6,minTrackingConfidence:.5});
+  hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.5});
   hands.onResults(r=>{
     const L=r.multiHandLandmarks||[],seen={};
     const list=L.map((l,i)=>{let lb=(r.multiHandedness&&r.multiHandedness[i]&&r.multiHandedness[i].label)||'H';if(seen[lb])lb+='2';seen[lb]=1;return{label:lb,raw:l}});
-    resT=performance.now();fresh=list;buildMask(list,pending);
+    stalls=0;
+    try{if(list.length)resT=performance.now();fresh=list;buildMask(list,pending)}catch(e){console.warn(e);mask2.fill(0)}
   });
   await hands.initialize();
 }
@@ -292,13 +295,34 @@ function updateHands(now){
   if(now-resT>350){mask2.fill(0)}
 }
 
+/* ---------- recovery: keep camera and tracker alive ---------- */
+function watchdog(now){
+  // camera rotated or changed resolution
+  if(video.videoWidth&&(video.videoWidth!==vw||video.videoHeight!==vh)){vw=video.videoWidth;vh=video.videoHeight;layout()}
+  // tracker stuck on a frame for too long: unblock it, rebuild it if it keeps happening
+  if(handsBusy&&now-sendT>1500){handsBusy=false;if(++stalls>=2){stalls=0;restarting=true;initHands(true).catch(()=>{}).finally(()=>restarting=false)}}
+  // camera feed frozen (phone locked, app switched, track ended)
+  const tr=stream&&stream.getVideoTracks()[0];
+  if(video.currentTime!==lastVT){lastVT=video.currentTime;vtT=now}
+  else if(now-vtT>1500&&!restarting&&document.visibilityState==='visible'){vtT=now;
+    if(!tr||tr.readyState==='ended'){restarting=true;startCamera().catch(()=>{}).finally(()=>restarting=false)}
+    else video.play().catch(()=>{});
+  }
+  // let the user know we are still looking
+  const none=now-resT>2500;
+  if(none&&!noHandMsg&&ring.mode!=='worn'){noHandMsg=true;setMsg('','Looking for your hand… hold it in front of the camera.')}
+  else if(!none&&noHandMsg){noHandMsg=false;setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.')}
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&state==='live'){vtT=performance.now();video.play().catch(()=>{});handsBusy=false}});
+
 /* ---------- main loop ---------- */
 function frame(now){
   requestAnimationFrame(frame);
   const dt=Math.min(.05,(now-last)/1000);last=now;const t=(now-t0)/1000;
   if(state!=='live'||!vw)return;
-  if(hands&&!handsBusy&&video.readyState>=2){
-    handsBusy=true;pending=snapshot();
+  watchdog(now);
+  if(hands&&!handsBusy&&video.readyState>=2&&!restarting){
+    handsBusy=true;sendT=now;pending=snapshot();
     hands.send({image:video}).catch(()=>{}).finally(()=>handsBusy=false);
   }
   updateHands(now);
