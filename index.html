@@ -42,6 +42,7 @@ let vw=0,vh=0,sc=1,ox=0,oy=0;
 let mask2,mtmp,shade,hd;            // hand mask, brightness, hand surface depth (toward camera)
 let pa,pox,poy,pvx,pvy,pjx,pjy;
 let state='start',facing=mobile?'environment':'user',mirror=!mobile,stream=null;
+let det=null,detKind='',lastDetVT=-1,skinM=null,seenT=0,lastBox=null,lastCen=null,lastArea=0,maskT=0;
 let hands=null,handsBusy=false,pending=null,resT=0,fresh=null,sendT=0,stalls=0,lastVT=-1,vtT=0,restarting=false,noHandMsg=false;
 const HS={};                         // label -> {hs,k,t,pinch,just}
 let t0=performance.now(),last=t0;
@@ -118,6 +119,34 @@ function snapshot(){
   pctx.setTransform(1,0,0,1,0,0);
   return pctx.getImageData(0,0,GW,GH).data;
 }
+const TV='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+async function initTracker(){
+  try{
+    const vis=await import(TV+'/vision_bundle.mjs');
+    const fs=await vis.FilesetResolver.forVisionTasks(TV+'/wasm');
+    const opts=d=>({baseOptions:{modelAssetPath:MODEL,delegate:d},runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.35,minHandPresenceConfidence:.35,minTrackingConfidence:.35});
+    try{det=await vis.HandLandmarker.createFromOptions(fs,opts('GPU'))}catch(e){console.warn('GPU off',e);det=await vis.HandLandmarker.createFromOptions(fs,opts('CPU'))}
+    detKind='tasks';return;
+  }catch(e){console.warn('new tracker unavailable, using the older one',e)}
+  await initHands();detKind='legacy';
+}
+function runTasks(now){
+  if(video.readyState<2||video.currentTime===lastDetVT)return;
+  lastDetVT=video.currentTime;
+  const data=snapshot();let r=null;
+  try{r=det.detectForVideo(video,now)}catch(e){console.warn(e);return}
+  const hd_=r.handedness||r.handednesses||[],seen={};
+  const list=(r.landmarks||[]).map((l,i)=>{let lb=(hd_[i]&&hd_[i][0]&&hd_[i][0].categoryName)||'H';if(seen[lb])lb+='2';seen[lb]=1;return{label:lb,raw:l}});
+  handle(list,data,now);
+}
+function handle(list,data,now){
+  stalls=0;
+  try{
+    if(list.length){resT=now;fresh=list;buildMask(list,data)}
+    else{fresh=[];follow(data,now)}
+  }catch(e){console.warn(e);mask2.fill(0)}
+}
 async function initHands(force){
   if((hands&&!force)||typeof Hands==='undefined')return;
   if(hands){try{hands.close()}catch(e){}}
@@ -127,8 +156,7 @@ async function initHands(force){
   hands.onResults(r=>{
     const L=r.multiHandLandmarks||[],seen={};
     const list=L.map((l,i)=>{let lb=(r.multiHandedness&&r.multiHandedness[i]&&r.multiHandedness[i].label)||'H';if(seen[lb])lb+='2';seen[lb]=1;return{label:lb,raw:l}});
-    stalls=0;
-    try{if(list.length)resT=performance.now();fresh=list;buildMask(list,pending)}catch(e){console.warn(e);mask2.fill(0)}
+    handle(list,pending,performance.now());
   });
   await hands.initialize();
 }
@@ -143,6 +171,46 @@ function buildMask(list,data){
   mask2.fill(0);hd.fill(-1e9);
   if(!data)return;
   for(const h of list)maskHand(h.raw,data);
+  remember(performance.now());
+}
+function remember(now){
+  let n=0,sx=0,sy=0,x0=1e9,y0=1e9,x1=-1,y1=-1;
+  for(let i=0;i<GN;i++)if(mask2[i]){const x=i%GW,y=(i/GW)|0;n++;sx+=x;sy+=y;if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
+  maskT=now;
+  if(n<20)return;
+  lastArea=n;lastBox={x0,y0,x1,y1};lastCen=[sx/n,sy/n];seenT=now;
+}
+/* when the tracker loses the hand (too fast, partly out of frame), keep following it by skin colour */
+function follow(data,now){
+  mask2.fill(0);hd.fill(-1e9);
+  if(!data||!skinM||!lastBox||now-seenT>3000)return;
+  const b=lastBox,m=Math.round(Math.max(b.x1-b.x0,b.y1-b.y0)*.35)+3;
+  const x0=Math.max(0,b.x0-m),y0=Math.max(0,b.y0-m),x1=Math.min(GW-1,b.x1+m),y1=Math.min(GH-1,b.y1+m);
+  const bw=x1-x0+1,bh=y1-y0+1,loc=new Uint8Array(bw*bh),lab=new Int32Array(bw*bh),q=new Int32Array(bw*bh);
+  for(let y=0;y<bh;y++)for(let x=0;x<bw;x++){
+    const j=((y+y0)*GW+x+x0)*4,r=data[j],g=data[j+1],bl=data[j+2];
+    const zr=(.5*r-.4187*g-.0813*bl-skinM.mr)/skinM.sr,zb=(-.1687*r-.3313*g+.5*bl-skinM.mb)/skinM.sb;
+    if(zr*zr+zb*zb<6.5)loc[y*bw+x]=1;
+  }
+  // largest connected blob
+  let best=0,bestL=0,L=0;
+  for(let s0=0;s0<loc.length;s0++){if(!loc[s0]||lab[s0])continue;L++;let h=0,tl=0;q[tl++]=s0;lab[s0]=L;let n=0;
+    while(h<tl){const c=q[h++];n++;const x=c%bw,y=(c/bw)|0;
+      if(x>0&&loc[c-1]&&!lab[c-1]){lab[c-1]=L;q[tl++]=c-1}if(x<bw-1&&loc[c+1]&&!lab[c+1]){lab[c+1]=L;q[tl++]=c+1}
+      if(y>0&&loc[c-bw]&&!lab[c-bw]){lab[c-bw]=L;q[tl++]=c-bw}if(y<bh-1&&loc[c+bw]&&!lab[c+bw]){lab[c+bw]=L;q[tl++]=c+bw}}
+    if(n>best){best=n;bestL=L}}
+  if(best<lastArea*.15||best>lastArea*3)return;
+  for(let y=1;y<bh-1;y++)for(let x=1;x<bw-1;x++){
+    let s=0;for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++)s+=lab[(y+j)*bw+x+i]===bestL?1:0;
+    if(s>=5){const gi=(y+y0)*GW+x+x0;mask2[gi]=1}
+  }
+  for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){const i=y*GW+x;if(!mask2[i])continue;
+    const edge=x===0||y===0||x===GW-1||y===GH-1||!mask2[i-1]||!mask2[i+1]||!mask2[i-GW]||!mask2[i+GW];shade[i]=edge?255:218}
+  const pc0=lastCen;remember(now);
+  if(pc0&&lastCen){ // carry the tracked hands (and a held or worn ring) along with the blob
+    const dx=(lastCen[0]-pc0[0])*G,dy=(lastCen[1]-pc0[1])*G;
+    for(const l in HS){const h=HS[l];h.hs=h.hs.map(p=>V(p.x+dx,p.y+dy,p.z));h.t=now}
+  }
 }
 function maskHand(lm,data){
   const S=lm.map(scr),L=S.map(p=>[p.x/G,p.y/G,p.z]);
@@ -157,7 +225,7 @@ function maskHand(lm,data){
   for(const[a,b]of pts)for(const t of[.35,.5,.65]){const c=yc(L[a][0]+(L[b][0]-L[a][0])*t,L[a][1]+(L[b][1]-L[a][1])*t);if(c){cr.push(c[0]);cb.push(c[1])}}
   const mean=a=>a.reduce((s,v)=>s+v,0)/a.length,sd=(a,m)=>Math.sqrt(a.reduce((s,v)=>s+(v-m)**2,0)/a.length);
   let useSkin=cr.length>8,mr=0,mb=0,sr=1,sb=1;
-  if(useSkin){mr=mean(cr);mb=mean(cb);sr=Math.max(3.5,sd(cr,mr));sb=Math.max(3.5,sd(cb,mb));if(sr>18||sb>18)useSkin=false}
+  if(useSkin){mr=mean(cr);mb=mean(cb);sr=Math.max(3.5,sd(cr,mr));sb=Math.max(3.5,sd(cb,mb));if(sr>18||sb>18)useSkin=false;else skinM={mr,mb,sr:Math.max(sr,5),sb:Math.max(sb,5)}}
   let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;for(const p of[...L,wr]){x0=Math.min(x0,p[0]);y0=Math.min(y0,p[1]);x1=Math.max(x1,p[0]);y1=Math.max(y1,p[1])}
   const pad=k*.9;x0=Math.max(0,x0-pad|0);y0=Math.max(0,y0-pad|0);x1=Math.min(GW-1,x1+pad|0);y1=Math.min(GH-1,y1+pad|0);
   const bw=x1-x0+1,loc=new Uint8Array(bw*(y1-y0+1)),ldep=new Float32Array(loc.length);
@@ -292,7 +360,7 @@ function updateHands(now){
     fresh=null;
   }
   for(const l in HS)if(now-HS[l].t>350)delete HS[l];
-  if(now-resT>350){mask2.fill(0)}
+  if(now-maskT>350){mask2.fill(0)}
 }
 
 /* ---------- recovery: keep camera and tracker alive ---------- */
@@ -300,7 +368,7 @@ function watchdog(now){
   // camera rotated or changed resolution
   if(video.videoWidth&&(video.videoWidth!==vw||video.videoHeight!==vh)){vw=video.videoWidth;vh=video.videoHeight;layout()}
   // tracker stuck on a frame for too long: unblock it, rebuild it if it keeps happening
-  if(handsBusy&&now-sendT>1500){handsBusy=false;if(++stalls>=2){stalls=0;restarting=true;initHands(true).catch(()=>{}).finally(()=>restarting=false)}}
+  if(detKind==='legacy'&&handsBusy&&now-sendT>1500){handsBusy=false;if(++stalls>=2){stalls=0;restarting=true;initHands(true).catch(()=>{}).finally(()=>restarting=false)}}
   // camera feed frozen (phone locked, app switched, track ended)
   const tr=stream&&stream.getVideoTracks()[0];
   if(video.currentTime!==lastVT){lastVT=video.currentTime;vtT=now}
@@ -321,7 +389,8 @@ function frame(now){
   const dt=Math.min(.05,(now-last)/1000);last=now;const t=(now-t0)/1000;
   if(state!=='live'||!vw)return;
   watchdog(now);
-  if(hands&&!handsBusy&&video.readyState>=2&&!restarting){
+  if(detKind==='tasks'&&!restarting)runTasks(now);
+  else if(hands&&!handsBusy&&video.readyState>=2&&!restarting){
     handsBusy=true;sendT=now;pending=snapshot();
     hands.send({image:video}).catch(()=>{}).finally(()=>handsBusy=false);
   }
@@ -385,7 +454,7 @@ $('start').onclick=async()=>{
     setMsg('Asking for camera access…','Tap Allow in the popup.');await startCamera();
     $('start').hidden=true;
     setMsg('Loading hand tracking…','This takes a few seconds the first time.');
-    await initHands();
+    await initTracker();
     state='live';$('flip').hidden=false;
     setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.');
   }catch(err){
