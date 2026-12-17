@@ -14,6 +14,13 @@ video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
 button{font:inherit;font-size:15px;background:#0008;color:#fff;border:1px solid #555;border-radius:999px;padding:11px 20px;min-height:44px;cursor:pointer}
 button.main{background:#fff;color:#000;border-color:#fff;font-weight:600}
 button:focus-visible{outline:2px solid #fff;outline-offset:3px}
+#net{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom));white-space:nowrap;background:#0009;border:1px solid #555;color:#fff;border-radius:999px;padding:6px 12px;font-size:13px;pointer-events:none}
+#net.ok{border-color:#9cf;color:#cdeaff}
+#mpPanel{position:fixed;inset:0;background:#000c;display:flex;align-items:center;justify-content:center;padding:20px}
+#mpPanel .card{background:#111;border:1px solid #444;border-radius:18px;padding:22px;max-width:360px;width:100%;display:grid;gap:12px;text-align:center}
+#mpPanel b{font-size:20px}#mpPanel p{margin:0;color:#bbb}
+#mpPanel .row{display:flex;gap:8px}#mpPanel input{flex:1;min-width:0;font:inherit;font-size:20px;letter-spacing:.15em;text-transform:uppercase;text-align:center;background:#000;color:#fff;border:1px solid #555;border-radius:12px;padding:10px;min-height:44px}
+#mpPanel .or{color:#888;font-size:13px}#mpCodeOut{font-size:34px;letter-spacing:.2em;font-weight:700;color:#cdeaff}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -21,12 +28,24 @@ button:focus-visible{outline:2px solid #fff;outline-offset:3px}
 <video id="v" playsinline muted autoplay></video>
 <canvas id="c"></canvas>
 <div id="msg"><b>Particle ring try-on</b>Your hands appear as white particles. Pinch the ring to pick it up, or push a finger through it to wear it.</div>
+<div id="net" hidden></div>
+<div id="mpPanel" hidden><div class="card">
+  <b>Play together</b>
+  <p>Both of you open this page on your own phones. One creates a code, the other types it in.</p>
+  <div id="mpCodeOut" hidden></div>
+  <button id="mpCreate" class="main">Create a code</button>
+  <div class="or">or join your partner</div>
+  <div class="row"><input id="mpCode" maxlength="6" placeholder="CODE" autocapitalize="characters" autocomplete="off" spellcheck="false" aria-label="Session code"><button id="mpJoin">Join</button></div>
+  <button id="mpClose">Close</button>
+</div></div>
 <div id="ui">
   <button id="start" class="main">Start camera</button>
   <button id="help" class="main" hidden>Help me wear the ring</button>
+  <button id="mp" hidden>Play together</button>
   <button id="off" hidden>Reset ring</button>
   <button id="flip" hidden>Flip camera</button>
 </div>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js" defer></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
 <script>
 {
@@ -40,7 +59,7 @@ const mobile=matchMedia('(pointer:coarse)').matches;
 let W=0,H=0,DPR=1,img,buf,PS=2;
 let G=5,GW=0,GH=0,GN=0;
 let vw=0,vh=0,sc=1,ox=0,oy=0;
-let mask2,mtmp,shade,hd;            // hand mask, brightness, hand surface depth (toward camera)
+let mask2,mtmp,shade,hd,rm,rhd,rshade,ptint;            // hand mask, brightness, hand surface depth (toward camera)
 let pa,pox,poy,pvx,pvy,pjx,pjy;
 let state='start',facing=mobile?'environment':'user',mirror=!mobile,stream=null;
 let det=null,detKind='',lastDetVT=-1,skinM=null,seenT=0,lastBox=null,lastCen=null,lastArea=0,maskT=0;
@@ -94,7 +113,7 @@ function resize(){
   PS=DPR>=1.5?2:1;G=Math.max(3,Math.round(2.6*DPR));
   GW=Math.ceil(W/G);GH=Math.ceil(H/G);GN=GW*GH;
   pc.width=GW;pc.height=GH;
-  mask2=new Uint8Array(GN);mtmp=new Uint8Array(GN);shade=new Uint8Array(GN);hd=new Float32Array(GN);
+  mask2=new Uint8Array(GN);mtmp=new Uint8Array(GN);shade=new Uint8Array(GN);hd=new Float32Array(GN);rm=new Uint8Array(GN);rhd=new Float32Array(GN);rshade=new Uint8Array(GN);ptint=new Uint8Array(GN);
   pa=new Float32Array(GN);pox=new Float32Array(GN);poy=new Float32Array(GN);pvx=new Float32Array(GN);pvy=new Float32Array(GN);
   pjx=new Float32Array(GN);pjy=new Float32Array(GN);
   for(let i=0;i<GN;i++){pjx[i]=(Math.random()-.5)*G*.5;pjy[i]=(Math.random()-.5)*G*.5}
@@ -220,8 +239,9 @@ function follow(data,now){
     for(const l in HS){const h=HS[l];h.hs=h.hs.map(p=>V(p.x+dx,p.y+dy,p.z));h.t=now}
   }
 }
-function maskHand(lm,data){
-  const S=lm.map(scr),L=S.map(p=>[p.x/G,p.y/G,p.z]);
+function maskHand(lm,data){maskHandS(lm.map(scr),data,mask2,hd,shade)}
+function maskHandS(S,data,M,D,SH){
+  const L=S.map(p=>[p.x/G,p.y/G,p.z]);
   const k=Math.hypot(S[5].x-S[9].x,S[5].y-S[9].y,S[5].z-S[9].z)/G;if(k<.5)return;
   const dx=L[0][0]-L[9][0],dy=L[0][1]-L[9][1],dl=Math.hypot(dx,dy)||1;
   const wr=[L[0][0]+dx/dl*k*.6,L[0][1]+dy/dl*k*.6,L[0][2]];
@@ -230,7 +250,7 @@ function maskHand(lm,data){
   const pts=[[5,6],[9,10],[13,14],[17,18],[6,7],[10,11],[0,9],[5,17],[1,2]];
   const cr=[],cb=[];
   const yc=(x,y)=>{x=x|0;y=y|0;if(x<0||y<0||x>=GW||y>=GH)return null;const j=(y*GW+x)*4,r=data[j],g=data[j+1],b=data[j+2];return[.5*r-.4187*g-.0813*b,-.1687*r-.3313*g+.5*b]};
-  for(const[a,b]of pts)for(const t of[.35,.5,.65]){const c=yc(L[a][0]+(L[b][0]-L[a][0])*t,L[a][1]+(L[b][1]-L[a][1])*t);if(c){cr.push(c[0]);cb.push(c[1])}}
+  if(data)for(const[a,b]of pts)for(const t of[.35,.5,.65]){const c=yc(L[a][0]+(L[b][0]-L[a][0])*t,L[a][1]+(L[b][1]-L[a][1])*t);if(c){cr.push(c[0]);cb.push(c[1])}}
   const mean=a=>a.reduce((s,v)=>s+v,0)/a.length,sd=(a,m)=>Math.sqrt(a.reduce((s,v)=>s+(v-m)**2,0)/a.length);
   let useSkin=cr.length>8,mr=0,mb=0,sr=1,sb=1;
   if(useSkin){mr=mean(cr);mb=mean(cb);sr=Math.max(3.5,sd(cr,mr));sb=Math.max(3.5,sd(cb,mb));if(sr>18||sb>18)return;else skinM={mr,mb,sr:Math.max(sr,5),sb:Math.max(sb,5)}}
@@ -255,12 +275,12 @@ function maskHand(lm,data){
     let s=0;for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){const xx=x+i,yy=y+j;if(xx>=0&&yy>=0&&xx<bw&&yy<bh)s+=loc[yy*bw+xx]}
     if(s<5)continue;
     const gi=(y+y0)*GW+(x+x0),z=ldep[y*bw+x];
-    mask2[gi]=1;if(z>hd[gi])hd[gi]=z;
+    M[gi]=1;if(z>D[gi])D[gi]=z;
   }
   for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-    const i=y*GW+x;if(!mask2[i])continue;
-    const edge=x===0||y===0||x===GW-1||y===GH-1||!mask2[i-1]||!mask2[i+1]||!mask2[i-GW]||!mask2[i+GW];
-    shade[i]=edge?255:218;
+    const i=y*GW+x;if(!M[i])continue;
+    const edge=x===0||y===0||x===GW-1||y===GH-1||!M[i-1]||!M[i+1]||!M[i-GW]||!M[i+GW];
+    SH[i]=edge?255:218;
   }
 }
 
@@ -270,10 +290,16 @@ function plot(x,y,v){
   v=v>255?255:v|0;const c=0xff000000|v<<16|v<<8|v;let o=yi*W+xi;
   buf[o]=c;if(PS>1){buf[o+1]=c;buf[o+W]=c;buf[o+W+1]=c}
 }
+function plotRGB(x,y,r,g,b){
+  const xi=x|0,yi=y|0;if(xi<0||yi<0||xi>=W-PS||yi>=H-PS)return;
+  const c=0xff000000|(b>255?255:b|0)<<16|(g>255?255:g|0)<<8|(r>255?255:r|0);let o=yi*W+xi;
+  buf[o]=c;if(PS>1){buf[o+1]=c;buf[o+W]=c;buf[o+W+1]=c}
+}
 function particles(t){
   const spread=G*9;
   for(let i=0;i<GN;i++){
-    if(mask2[i]||(helper.on&&km&&km[i])){
+    if(mask2[i]||rm[i]||(helper.on&&km&&km[i])){
+      ptint[i]=!mask2[i]&&rm[i]?1:0;if(ptint[i])shade[i]=rshade[i];
       if(pa[i]<.05){const a=Math.random()*6.283,d=(mask2[i]?spread:helper.age<.9?G*14:G*2)*(.4+Math.random());pox[i]=Math.cos(a)*d;poy[i]=Math.sin(a)*d;pvx[i]=pvy[i]=0}
       pvx[i]=(pvx[i]-pox[i]*.3)*.55;pvy[i]=(pvy[i]-poy[i]*.3)*.55;
       pa[i]+=(1-pa[i])*.4;
@@ -283,7 +309,8 @@ function particles(t){
     }else continue;
     pox[i]+=pvx[i];poy[i]+=pvy[i];
     const x=(i%GW)*G+G/2+pjx[i]+pox[i],y=((i/GW)|0)*G+G/2+pjy[i]+poy[i];
-    plot(x,y,shade[i]*pa[i]*(.9+.1*Math.sin(t*7+i)));
+    const v=shade[i]*pa[i]*(.9+.1*Math.sin(t*7+i));
+    if(ptint[i])plotRGB(x,y,v*.62,v*.85,v*1.05);else plot(x,y,v); // partner's hand in light blue
   }
 }
 
@@ -326,7 +353,7 @@ function drawRing(p,t){
   for(let i=0;i<R.length;i++){
     const q=R[i],s=proj(p,q[0],q[1],q[2]);
     const ci=cellAt(s.x,s.y);
-    if(ci>=0&&mask2[ci]&&hd[ci]>s.z)continue;          // a finger is in front of this part of the ring
+    if(ci>=0&&((mask2[ci]&&hd[ci]>s.z)||(rm[ci]&&rhd[ci]>s.z)))continue;          // a finger is in front of this part of the ring
     let v;
     if(q[6]===0){const n=V(q[3]*p.ex.x+q[4]*p.ey.x+q[5]*p.ez.x,q[3]*p.ex.y+q[4]*p.ey.y+q[5]*p.ez.y,q[3]*p.ex.z+q[4]*p.ey.z+q[5]*p.ez.z);v=85+170*Math.max(0,dot(n,LIGHT))+25*q[7]}
     else if(q[6]===1){const w=Math.sin(t*5+q[7]*60);v=165+90*w*w;if(w>.985)v=255}
@@ -335,7 +362,7 @@ function drawRing(p,t){
   }
 }
 function setMode(m,label){ring.mode=m;ring.hand=label||null;ring.blend=0;ring.lostT=0;$('off').hidden=m==='free'&&ring.rest===null}
-function grab(label){
+function grab(label){netClaimSoon();
   const h=HS[label],F=handFrame(h),p=ring.disp,nS=Math.min(p.S,h.k*.55);
   // shrink to real ring size for this hand, keeping the pinched part of the band between the fingers
   ring.rel={c:toL(F,scl(sub(p.c,F.O),nS/p.S)),ez:toL(F,p.ez),ey:toL(F,p.ey),S:nS};
@@ -346,13 +373,13 @@ function release(){
   ring.rest=ring.disp;ring.relT=(performance.now()-t0)/1000;ring.cool=.6;setMode('free');$('off').hidden=false;
   setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.');
 }
-function wear(label,f){
+function wear(label,f){netClaimSoon();
   ring.finger=f;ring.sign=1;setMode('worn',label);
   const w=wornTarget().ey;ring.sign=Math.abs(w.z)>.35?(w.z<0?-1:1):(dot(w,ring.disp.ey)<0?-1:1);
   ring.cool=.6;$('off').hidden=false;
   setMsg('','Ring on. To take it off, pinch it with your other hand and pull.');
 }
-function resetRing(){if(helper.on)helperStop();ring.rest=homePose();ring.relT=(performance.now()-t0)/1000;setMode('free');ring.blend=0;$('off').hidden=true;setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.')}
+function resetRing(){netClaimSoon();if(helper.on)helperStop();ring.rest=homePose();ring.relT=(performance.now()-t0)/1000;setMode('free');ring.blend=0;$('off').hidden=true;setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.')}
 
 /* ---------- the helper: a friendly person who puts the ring on for you ---------- */
 const helper={on:false,phase:'',kt:0,age:0,label:null,dir:1,gx:0,gy:0,h:100,x:0,ready:0,lost:0,last:null,p0:null,g0:null,flyDur:.8,spark:0};
@@ -450,7 +477,7 @@ function placeHelper(h){
   return{dir,gx,gy,h:kh,p0};
 }
 function helperStart(){
-  if(state!=='live')return;
+  if(state!=='live'||net.on)return;
   helper.on=true;helper.sparked=false;helper.spark=0;helper.flySet=false;helper.turned=false;helper.waved=false;helper.face=null;helper.phase='wait';helper.kt=0;helper.ready=0;helper.lost=0;helper.label=null;helper.age=0;
   ring.mode='helper';ring.hand=null;
   $('help').hidden=true;$('off').hidden=false;
@@ -568,7 +595,7 @@ function updateHands(now){
     }
     fresh=null;
   }
-  for(const l in HS)if(now-HS[l].t>350)delete HS[l];
+  for(const l in HS)if(now-HS[l].t>(l.startsWith('P:')?900:350))delete HS[l];
   if(now-maskT>350){mask2.fill(0)}
 }
 
@@ -592,6 +619,91 @@ function watchdog(now){
 }
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&state==='live'){vtT=performance.now();video.play().catch(()=>{});handsBusy=false}});
 
+/* ---------- playing together over the internet ---------- */
+const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt'];
+const net={on:false,client:null,code:'',id:Math.random().toString(36).slice(2,10),seenT:0,owner:null,seq:0,pose:null,remote:[],remoteT:0,sendT:0,claim:false,host:false,bi:0};
+const partnerOn=now=>net.on&&now-net.seenT<4000;
+function iOwn(now){
+  if(!net.on)return true;
+  if(!partnerOn(now)){if(net.owner!==net.id)net.owner=net.id;return true}
+  return net.owner===net.id;
+}
+function netClaimSoon(){if(net.on){net.seq++;net.owner=net.id;net.claim=true;net.lastKey=null}}
+const swapL=l=>l==null?null:l.startsWith('P:')?l.slice(2):'P:'+l;
+const r4=v=>Math.round(v*1e4)/1e4;
+function encPose(p){return[p.c.x/W,p.c.y/H,p.c.z/W,p.S/W,p.ez.x,p.ez.y,p.ez.z,p.ey.x,p.ey.y,p.ey.z].map(r4)}
+function decPose(a){return ortho(V((1-a[0])*W,(1-a[1])*H,a[2]*W),a[3]*W,V(-a[4],-a[5],a[6]),V(-a[7],-a[8],a[9]))} // partner sits across from you
+function pub(m){if(net.client&&net.client.connected){m.id=net.id;try{net.client.publish('ringtryon/v1/'+net.code,JSON.stringify(m),{qos:0})}catch(e){}}}
+function netStatus(){
+  const el=$('net');if(!net.on){el.hidden=true;return}
+  el.hidden=false;const ok=partnerOn(performance.now());el.className=ok?'ok':'';
+  el.textContent=!net.client||!net.client.connected?'Connecting…':ok?'Partner connected · '+net.code:'Code '+net.code+' · waiting for partner';
+}
+function netStart(code,host){
+  if(typeof mqtt==='undefined'){setMsg('Could not load the connection library','Check your internet connection and reload.');return}
+  netStop(true);
+  Object.assign(net,{on:true,code,host,seq:host?1:0,owner:host?net.id:null,seenT:0,pose:null,remote:[],claim:false});
+  $('mp').textContent='Leave session';$('help').hidden=true;if(helper.on)helperStop();
+  const go=()=>{
+    const c=mqtt.connect(BROKERS[net.bi%BROKERS.length],{clientId:'rt_'+net.id+'_'+(Math.random()*1e6|0),keepalive:20,reconnectPeriod:2500,connectTimeout:8000,clean:true});
+    net.client=c;let ok=false;
+    c.on('connect',()=>{ok=true;c.subscribe('ringtryon/v1/'+net.code);pub({t:'hello'});netStatus()});
+    c.on('message',(tp,buf)=>{try{onNet(JSON.parse(buf.toString()))}catch(e){}});
+    c.on('error',()=>{});
+    setTimeout(()=>{if(net.client===c&&!ok&&net.on){c.end(true);net.bi++;go()}},9000); // try the next server
+  };
+  go();netStatus();
+}
+function netStop(quiet){
+  if(net.client){try{pub({t:'bye'});net.client.end(true)}catch(e){}}
+  net.client=null;net.on=false;net.remote=[];for(const l in HS)if(l.startsWith('P:'))delete HS[l];
+  if(rm)rm.fill(0);$('mp').textContent='Play together';$('help').hidden=state!=='live';
+  if(ring.mode!=='free'&&ring.hand&&ring.hand.startsWith('P:')){ring.rest=ring.disp;setMode('free')}
+  netStatus();if(!quiet)setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.');
+}
+function onNet(m){
+  if(!m||m.id===net.id)return;
+  const now=performance.now(),was=partnerOn(now);net.seenT=now;
+  if(!was){netStatus();setMsg('','Connected! Your partner’s hand shows in blue, across from yours. Hold the ring out for them, or take it from them.');if(net.owner===net.id)net.claim=true}
+  if(m.t==='bye'){net.seenT=0;netStatus();return}
+  if(m.t==='h'){net.remote=m.hands||[];net.remoteT=now}
+  if(m.t==='r'){
+    const accept=m.seq>net.seq||(m.seq===net.seq&&(m.o===net.owner||String(m.o)<String(net.owner)));
+    if(!accept)return;
+    net.seq=m.seq;net.owner=m.o;
+    if(m.o!==net.id){
+      const key=m.m+'|'+m.hd;
+      if(key!==net.lastKey){net.lastKey=key;
+        if(m.m==='worn')setMsg('','Your partner is wearing the ring! Pinch it to take it back.');
+        else if(m.m==='held')setMsg('','Your partner is holding the ring. Push a finger through it, or pinch it to take it.');
+        else setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.');
+        $('off').hidden=false}
+      net.pose=decPose(m.p);ring.mode=m.m;ring.hand=swapL(m.hd);ring.finger=m.f;if(!ring.disp)ring.disp=net.pose}
+    else net.lastKey=null;
+  }
+}
+function netApply(now){
+  rm.fill(0);rhd.fill(-1e9);
+  if(!net.on)return;
+  if(now-net.remoteT<900)for(const r of net.remote){
+    const l='P:'+r.l,p=r.p,ns=[];for(let i=0;i<21;i++)ns.push(V((1-p[i*3])*W,(1-p[i*3+1])*H,p[i*3+2]*W));
+    const h=HS[l]||(HS[l]={hs:null,k:1,t:0,pinch:false,just:false,remote:true});
+    h.hs=h.hs?h.hs.map((q,i)=>lerpV(q,ns[i],.5)):ns;h.t=now;
+    h.k=Math.hypot(h.hs[5].x-h.hs[9].x,h.hs[5].y-h.hs[9].y,h.hs[5].z-h.hs[9].z)||1;
+  }
+  for(const l in HS)if(l.startsWith('P:'))maskHandS(HS[l].hs,null,rm,rhd,rshade);
+}
+function netSend(now){
+  if(!net.on||!net.client||!net.client.connected)return;
+  if(now-net.sendT<66&&!net.claim)return;
+  net.sendT=now;
+  const hands=Object.keys(HS).filter(l=>!l.startsWith('P:')).map(l=>({l,p:HS[l].hs.flatMap(q=>[r4(q.x/W),r4(q.y/H),r4(q.z/W)])}));
+  pub({t:'h',hands});
+  if(iOwn(now)&&ring.disp&&ring.mode!=='helper'){pub({t:'r',seq:net.seq,o:net.id,m:ring.mode,hd:ring.hand,f:ring.finger,p:encPose(ring.disp)});net.claim=false}
+  if((now/1000|0)%2===0)netStatus();
+}
+function codeGen(){const A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<6;i++)s+=A[Math.random()*A.length|0];return s}
+
 /* ---------- main loop ---------- */
 function frame(now){
   requestAnimationFrame(frame);
@@ -604,9 +716,10 @@ function frame(now){
     hands.send({image:video}).catch(()=>{}).finally(()=>handsBusy=false);
   }
   updateHands(now);
+  netApply(now);
   if(!ring.rest){ring.rest=homePose();ring.disp=ring.rest}
   ring.cool=Math.max(0,ring.cool-dt);
-  const labels=Object.keys(HS);
+  const labels=Object.keys(HS),mine=labels.filter(l=>!l.startsWith('P:')),own=iOwn(now);
 
   // free ring sits at the depth of the nearest hand part, so fingers can pass through it
   if(ring.mode==='free'){
@@ -614,17 +727,17 @@ function frame(now){
     for(const l of labels)for(const p of HS[l].hs){const d=Math.hypot(p.x-ring.disp.c.x,p.y-ring.disp.c.y);if(d<best){best=d;bz=p.z}}
     ring.freeZ+=(bz-ring.freeZ)*.3;
   }
-  // pinch to grab (also takes it off another hand's finger)
-  for(const l of labels){
+  // pinch to grab (also takes it off another hand's finger) - only your own hands act on this phone
+  for(const l of mine){
     const h=HS[l];
     if(h.just){h.just=false;
       if(ring.mode!=='helper'&&ring.hand!==l&&ring.cool===0){const P=lerpV(h.hs[4],h.hs[8],.5);if(distToRing(P)<Math.max(ring.disp.S*.45,h.k*.6))grab(l)}
     }
-    if(ring.mode==='held'&&ring.hand===l&&!h.pinch)release();
+    if(own&&ring.mode==='held'&&ring.hand===l&&!h.pinch)release();
   }
   // push a fingertip through the hole to wear it
   if(ring.mode!=='worn'&&ring.mode!=='helper'&&ring.cool===0&&Math.abs(ring.disp.ez.z)>.3){
-    for(const l of labels){
+    for(const l of mine){
       if(l===ring.hand)continue;
       const h=HS[l],hold=ring.hold[l]||(ring.hold[l]=[0,0,0,0]);
       for(let f=0;f<4;f++){
@@ -636,13 +749,16 @@ function frame(now){
       if(ring.mode==='worn')break;
     }
   }
-  if(ring.mode!=='free'&&ring.mode!=='helper'&&!HS[ring.hand]){if((ring.lostT+=dt)>.8)release()}
+  if(own&&ring.mode!=='free'&&ring.mode!=='helper'&&!HS[ring.hand]){if((ring.lostT+=dt)>.8)release()}
 
-  let target=ring.disp;
-  if(ring.mode==='free')target=freeTarget(t);
-  else if(ring.mode!=='helper'&&HS[ring.hand])target=ring.mode==='held'?heldTarget():wornTarget();
-  ring.blend=Math.min(1,ring.blend+dt*3);
-  ring.disp=mixPose(ring.disp,target,ring.mode==='free'?.12+.2*ring.blend:.2+.65*ring.blend);
+  if(iOwn(now)){
+    let target=ring.disp;
+    if(ring.mode==='free')target=freeTarget(t);
+    else if(ring.mode!=='helper'&&HS[ring.hand])target=ring.mode==='held'?heldTarget():wornTarget();
+    ring.blend=Math.min(1,ring.blend+dt*3);
+    ring.disp=mixPose(ring.disp,target,ring.mode==='free'?.12+.2*ring.blend:.2+.65*ring.blend);
+  }else if(net.pose)ring.disp=mixPose(ring.disp,net.pose,.45); // partner controls the ring right now
+  netSend(now);
 
   if(helper.on)helperUpdate(dt,now,t);
   buf.fill(0xff000000);
@@ -667,7 +783,7 @@ $('start').onclick=async()=>{
     $('start').hidden=true;
     setMsg('Loading hand tracking…','This takes a few seconds the first time.');
     await initTracker();
-    state='live';$('flip').hidden=false;$('help').hidden=false;
+    state='live';$('flip').hidden=false;$('help').hidden=false;$('mp').hidden=false;
     setMsg('','Pinch the ring to pick it up, or push a finger through it to wear it.');
   }catch(err){
     console.error(err);
@@ -678,6 +794,11 @@ $('start').onclick=async()=>{
 };
 $('off').onclick=resetRing;
 $('help').onclick=helperStart;
+$('mp').onclick=()=>{if(net.on){netStop();return}$('mpCodeOut').hidden=true;$('mpCreate').hidden=false;$('mpPanel').hidden=false};
+$('mpClose').onclick=()=>{$('mpPanel').hidden=true};
+$('mpCreate').onclick=()=>{const c=codeGen();$('mpCodeOut').textContent=c;$('mpCodeOut').hidden=false;$('mpCreate').hidden=true;netStart(c,true);setMsg('Your code: '+c,'Ask your partner to tap Play together and enter this code.');setTimeout(()=>{$('mpPanel').hidden=true},2500)};
+$('mpJoin').onclick=()=>{const c=$('mpCode').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');if(c.length<4){$('mpCode').focus();return}$('mpPanel').hidden=true;netStart(c,false);setMsg('Joining '+c+'…','Waiting for your partner’s phone.')};
+$('mpCode').addEventListener('keydown',e=>{if(e.key==='Enter')$('mpJoin').click()});
 $('flip').onclick=async()=>{facing=facing==='user'?'environment':'user';for(const l in HS)delete HS[l];mask2.fill(0);await startCamera();resetRing()};
 addEventListener('resize',resize);resize();
 requestAnimationFrame(frame);
