@@ -5,15 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Particle ring try-on</title>
 <style>
-html,body{margin:0;height:100%;background:#000;color:#eee;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+html,body{margin:0;height:100%;background:#000;color:#eee;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
 #msg{position:fixed;left:0;right:0;top:0;padding:calc(18px + env(safe-area-inset-top)) 20px 18px;text-align:center;font-size:16px;color:#ddd;text-shadow:0 0 8px #000;pointer-events:none}
 #msg b{display:block;font-size:22px;color:#fff;font-weight:600;margin-bottom:4px}
-#count{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:120px;font-weight:200;color:#fff;pointer-events:none;text-shadow:0 0 30px #fff8}
-#flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
 #ui{position:fixed;left:0;right:0;bottom:0;padding:16px 16px calc(18px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
-button{font:inherit;font-size:15px;background:#0008;color:#fff;border:1px solid #555;border-radius:999px;padding:11px 20px;min-height:44px;cursor:pointer;backdrop-filter:blur(6px)}
+button{font:inherit;font-size:15px;background:#0008;color:#fff;border:1px solid #555;border-radius:999px;padding:11px 20px;min-height:44px;cursor:pointer}
 button.main{background:#fff;color:#000;border-color:#fff;font-weight:600}
 button:focus-visible{outline:2px solid #fff;outline-offset:3px}
 [hidden]{display:none!important}
@@ -22,14 +20,10 @@ button:focus-visible{outline:2px solid #fff;outline-offset:3px}
 <body>
 <video id="v" playsinline muted autoplay></video>
 <canvas id="c"></canvas>
-<div id="msg"><b>Particle ring try-on</b>Uses your camera to turn the room black, show your hand as particles, and let you slide a ring onto your finger.</div>
-<div id="count"></div>
-<div id="flash"></div>
+<div id="msg"><b>Particle ring try-on</b>Your hand appears as white particles on black. Push a finger through the ring to wear it.</div>
 <div id="ui">
   <button id="start" class="main">Start camera</button>
-  <button id="cap" class="main" hidden>Capture background</button>
   <button id="off" hidden>Take ring off</button>
-  <button id="recap" hidden>Redo background</button>
   <button id="flip" hidden>Flip camera</button>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
@@ -39,16 +33,17 @@ const $=id=>document.getElementById(id);
 const video=$('v'),cv=$('c'),ctx=cv.getContext('2d');
 const pc=document.createElement('canvas'),pctx=pc.getContext('2d',{willReadFrequently:true});
 const gc=document.createElement('canvas'),gctx=gc.getContext('2d');
-const msg=$('msg'),count=$('count'),flash=$('flash');
-const SHOTS=6;
+const msg=$('msg');
+const mobile=matchMedia('(pointer:coarse)').matches;
 
 let W=0,H=0,DPR=1,img,buf,PS=2;
-let PW=160,PH=120,P=0,sc=1,ox=0,oy=0;
-let bg,thr,mask,mask2,lum,boost,fgIdx;
-let N=0,px,py,vx,vy,pa,pb,jx,jy;
-let state='start',facing='user',mirror=true,stream=null;
-let hands=null,handsBusy=false,handRaw=null,handT=0,handNew=false;
-let hs=null; // smoothed screen-space landmarks
+let G=5,GW=0,GH=0,GN=0;          // particle grid (one particle per cell)
+let vw=0,vh=0,sc=1,ox=0,oy=0;     // video -> screen (cover)
+let mask2,mtmp,snap=null,shade;   // hand mask on the grid
+let pa,pox,poy,pvx,pvy,pjx,pjy;   // per-cell particle state
+let state='start',facing=mobile?'environment':'user',mirror=!mobile,stream=null;
+let hands=null,handsBusy=false,handRaw=null,handT=0,pending=null;
+let hs=null;
 let t0=performance.now(),last=t0;
 
 /* ---------- ring point cloud (local units: band radius 1, axis = z, stone = +y) ---------- */
@@ -85,107 +80,102 @@ const nrm=a=>{const l=Math.hypot(a.x,a.y,a.z)||1;return V(a.x/l,a.y/l,a.z/l)};
 const lerpV=(a,b,t)=>V(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t);
 const LIGHT=nrm(V(-.35,-.7,.65));
 
+
 /* ---------- layout ---------- */
 function resize(){
   DPR=Math.min(window.devicePixelRatio||1,2);
   W=cv.width=Math.round(innerWidth*DPR);H=cv.height=Math.round(innerHeight*DPR);
   img=ctx.createImageData(W,H);buf=new Uint32Array(img.data.buffer);
   gc.width=Math.max(1,W>>3);gc.height=Math.max(1,H>>3);
-  PS=DPR>=1.5?2:1;layout();
+  PS=DPR>=1.5?2:1;G=Math.max(3,Math.round(2.6*DPR));
+  GW=Math.ceil(W/G);GH=Math.ceil(H/G);GN=GW*GH;
+  pc.width=GW;pc.height=GH;
+  mask2=new Uint8Array(GN);mtmp=new Uint8Array(GN);shade=new Uint8Array(GN);
+  pa=new Float32Array(GN);pox=new Float32Array(GN);poy=new Float32Array(GN);pvx=new Float32Array(GN);pvy=new Float32Array(GN);
+  pjx=new Float32Array(GN);pjy=new Float32Array(GN);
+  for(let i=0;i<GN;i++){pjx[i]=(Math.random()-.5)*G*.5;pjy[i]=(Math.random()-.5)*G*.5}
+  layout();
 }
-function layout(){sc=Math.max(W/PW,H/PH);ox=(W-PW*sc)/2;oy=(H-PH*sc)/2}
-function toS(u,v){return[ox+(mirror?1-u:u)*PW*sc,oy+v*PH*sc]}
-function cellAt(x,y){let u=(x-ox)/(PW*sc);if(mirror)u=1-u;const v=(y-oy)/(PH*sc);if(u<0||u>=1||v<0||v>=1)return-1;return((v*PH)|0)*PW+((u*PW)|0)}
+function layout(){if(!vw)return;sc=Math.max(W/vw,H/vh);ox=(W-vw*sc)/2;oy=(H-vh*sc)/2}
+function toS(u,v){return[ox+(mirror?1-u:u)*vw*sc,oy+v*vh*sc]}
+function cellAt(x,y){const cx=(x/G)|0,cy=(y/G)|0;return cx<0||cy<0||cx>=GW||cy>=GH?-1:cy*GW+cx}
 addEventListener('resize',resize);resize();
 
 /* ---------- camera ---------- */
 async function startCamera(){
   if(stream)stream.getTracks().forEach(t=>t.stop());
-  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:640},height:{ideal:480}}});
+  const portrait=innerHeight>innerWidth;
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:portrait?720:1280},height:{ideal:portrait?1280:720}}});
   video.srcObject=stream;await video.play();
   await new Promise(r=>video.videoWidth?r():video.onloadedmetadata=r);
-  const vw=video.videoWidth,vh=video.videoHeight;
-  if(vw>=vh){PW=160;PH=Math.round(160*vh/vw)}else{PH=160;PW=Math.round(160*vw/vh)}
-  P=PW*PH;pc.width=PW;pc.height=PH;
-  bg=new Float32Array(P*3);thr=new Float32Array(P);mask=new Uint8Array(P);mask2=new Uint8Array(P);
-  lum=new Uint8Array(P);boost=new Uint8Array(P);fgIdx=new Int32Array(P);
-  N=Math.min(14000,Math.round(P*.75));
-  px=new Float32Array(N);py=new Float32Array(N);vx=new Float32Array(N);vy=new Float32Array(N);
-  pa=new Float32Array(N);pb=new Float32Array(N);jx=new Float32Array(N);jy=new Float32Array(N);
-  for(let i=0;i<N;i++){px[i]=Math.random()*W;py[i]=Math.random()*H;jx[i]=Math.random()-.5;jy[i]=Math.random()-.5}
-  mirror=facing==='user';layout();
+  vw=video.videoWidth;vh=video.videoHeight;mirror=facing==='user';layout();
 }
-function grab(){pctx.drawImage(video,0,0,PW,PH);return pctx.getImageData(0,0,PW,PH).data}
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-
+// copy the visible part of the frame onto the particle grid
+function snapshot(){
+  pctx.setTransform(mirror?-1:1,0,0,1,mirror?GW:0,0);
+  const mx=mirror?(GW*G-ox-vw*sc):ox;
+  pctx.drawImage(video,mx/G,oy/G,vw*sc/G,vh*sc/G);
+  pctx.setTransform(1,0,0,1,0,0);
+  return pctx.getImageData(0,0,GW,GH).data;
+}
 async function initHands(){
   if(hands||typeof Hands==='undefined')return;
   hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
   hands.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:.6,minTrackingConfidence:.5});
-  hands.onResults(r=>{const l=r.multiHandLandmarks&&r.multiHandLandmarks[0];if(l){handRaw=l;handT=performance.now();handNew=true}});
-  try{await hands.initialize()}catch(e){console.warn(e);hands=null}
+  hands.onResults(r=>{
+    const l=r.multiHandLandmarks&&r.multiHandLandmarks[0];
+    if(l){handRaw=l;handT=performance.now();buildMask(l,pending)}else{handRaw=null;mask2.fill(0)}
+  });
+  await hands.initialize();
 }
 
-/* ---------- background capture ---------- */
-async function captureBackground(){
-  state='capture';show([]);
-  setMsg('Step out of the frame','Keep the camera still. Taking '+SHOTS+' photos of the empty scene.');
-  for(let k=3;k>0;k--){count.textContent=k;await sleep(800)}
-  count.textContent='';
-  const shots=[];
-  for(let s=0;s<SHOTS;s++){
-    const acc=new Float32Array(P*3);
-    for(let f=0;f<3;f++){const d=grab();for(let i=0,j=0;i<P;i++,j+=4){acc[i*3]+=d[j];acc[i*3+1]+=d[j+1];acc[i*3+2]+=d[j+2]}await sleep(50)}
-    for(let i=0;i<acc.length;i++)acc[i]/=3;
-    shots.push(acc);
-    setMsg('Photo '+(s+1)+' of '+SHOTS,'Stay out of the frame…');
-    flash.style.opacity=.35;setTimeout(()=>flash.style.opacity=0,120);
-    await sleep(280);
-  }
-  const tmp=new Float32Array(SHOTS);
-  for(let i=0;i<P*3;i++){for(let s=0;s<SHOTS;s++)tmp[s]=shots[s][i];tmp.sort();bg[i]=SHOTS%2?tmp[SHOTS>>1]:(tmp[SHOTS/2-1]+tmp[SHOTS/2])/2}
-  for(let i=0;i<P;i++){let mx=0;for(let s=0;s<SHOTS;s++){const a=shots[s];const d=Math.abs(a[i*3]-bg[i*3])+Math.abs(a[i*3+1]-bg[i*3+1])+Math.abs(a[i*3+2]-bg[i*3+2]);if(d>mx)mx=d}thr[i]=Math.min(130,30+1.3*mx)}
-  for(let i=0;i<N;i++)pa[i]=0;
-  ring.mix=0;ring.target=0;ring.cool=0;
-  state='live';show(['off','recap','flip']);$('off').hidden=true;
-  setMsg('','Bring your hand in. Push a finger through the ring to put it on.');
-}
-
-/* ---------- segmentation ---------- */
-const BONES=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17],[0,9],[0,13],[1,5],[5,17]];
-function buildBoost(){
-  boost.fill(0);
-  if(!handRaw||performance.now()-handT>250)return;
-  const L=handRaw.map(p=>[p.x*PW,p.y*PH]);
-  const rr=Math.max(2,.55*Math.hypot(L[5][0]-L[9][0],L[5][1]-L[9][1])),r2=rr*rr;
-  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;for(const[a,b]of L){x0=Math.min(x0,a);y0=Math.min(y0,b);x1=Math.max(x1,a);y1=Math.max(y1,b)}
-  x0=Math.max(0,x0-rr|0);y0=Math.max(0,y0-rr|0);x1=Math.min(PW-1,x1+rr|0);y1=Math.min(PH-1,y1+rr|0);
+/* ---------- hand mask: skeleton shape refined by skin colour ---------- */
+const FING=[[1,2,.5],[2,3,.48],[3,4,.44],[5,6,.42],[6,7,.4],[7,8,.37],[9,10,.43],[10,11,.41],[11,12,.38],[13,14,.41],[14,15,.39],[15,16,.36],[17,18,.36],[18,19,.34],[19,20,.31],
+  [0,1,.45],[1,5,.4],[5,9,.4],[9,13,.4],[13,17,.4],[17,0,.45],[0,5,.4],[0,9,.4],[0,13,.4]];
+const PALM=[0,1,2,5,9,13,17];
+function inPoly(x,y,P){let c=false;for(let i=0,j=P.length-1;i<P.length;j=i++){const a=P[i],b=P[j];if((a[1]>y)!==(b[1]>y)&&x<(b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0])c=!c}return c}
+function buildMask(lm,data){
+  mask2.fill(0);if(!data)return;
+  const L=lm.map(p=>{const[x,y]=toS(p.x,p.y);return[x/G,y/G]});
+  const k=Math.hypot(L[5][0]-L[9][0],L[5][1]-L[9][1]);if(k<.5)return;
+  // wrist cap pointing away from the fingers
+  const dx=L[0][0]-L[9][0],dy=L[0][1]-L[9][1],dl=Math.hypot(dx,dy)||1;
+  const wr=[L[0][0]+dx/dl*k*.6,L[0][1]+dy/dl*k*.6];
+  const bones=FING.map(([a,b,r])=>[L[a],L[b],r*k*1.05]);bones.push([L[0],wr,k*.95]);
+  const poly=PALM.map(i=>L[i]);
+  // skin colour model sampled along the fingers and palm
+  const pts=[[5,6],[9,10],[13,14],[17,18],[6,7],[10,11],[0,9],[5,17],[1,2]];
+  const cr=[],cb=[];
+  const yc=(x,y)=>{x=x|0;y=y|0;if(x<0||y<0||x>=GW||y>=GH)return null;const j=(y*GW+x)*4,r=data[j],g=data[j+1],b=data[j+2];return[.5*r-.4187*g-.0813*b,-.1687*r-.3313*g+.5*b]};
+  for(const[a,b]of pts)for(const t of[.35,.5,.65]){const c=yc(L[a][0]+(L[b][0]-L[a][0])*t,L[a][1]+(L[b][1]-L[a][1])*t);if(c){cr.push(c[0]);cb.push(c[1])}}
+  const mean=a=>a.reduce((s,v)=>s+v,0)/a.length,sd=(a,m)=>Math.sqrt(a.reduce((s,v)=>s+(v-m)**2,0)/a.length);
+  let useSkin=cr.length>8,mr=0,mb=0,sr=1,sb=1;
+  if(useSkin){mr=mean(cr);mb=mean(cb);sr=Math.max(3.5,sd(cr,mr));sb=Math.max(3.5,sd(cb,mb));if(sr>18||sb>18)useSkin=false}
+  let x0=1e9,y0=1e9,x1=-1e9,y1=-1e9;for(const p of[...L,wr]){x0=Math.min(x0,p[0]);y0=Math.min(y0,p[1]);x1=Math.max(x1,p[0]);y1=Math.max(y1,p[1])}
+  const pad=k*.9;x0=Math.max(0,x0-pad|0);y0=Math.max(0,y0-pad|0);x1=Math.min(GW-1,x1+pad|0);y1=Math.min(GH-1,y1+pad|0);
   for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-    for(const[a,b]of BONES){const A=L[a],B=L[b],dx=B[0]-A[0],dy=B[1]-A[1];let t=((x-A[0])*dx+(y-A[1])*dy)/(dx*dx+dy*dy||1);t=t<0?0:t>1?1:t;const ex=A[0]+dx*t-x,ey=A[1]+dy*t-y;if(ex*ex+ey*ey<r2){boost[y*PW+x]=1;break}}
-  }
-}
-function segment(){
-  const d=grab();buildBoost();
-  for(let i=0,j=0;i<P;i++,j+=4){
-    const r=d[j],g=d[j+1],b=d[j+2],k=i*3,br=bg[k],bgg=bg[k+1],bb=bg[k+2];
-    const L=(r*77+g*150+b*29)>>8;lum[i]=L;
-    const diff=Math.abs(r-br)+Math.abs(g-bgg)+Math.abs(b-bb);
-    const t=boost[i]?thr[i]*.5:thr[i];
-    let f=diff>t;
-    if(f&&!boost[i]){ // ignore soft shadows: darker but same colour
-      const bl=(br*77+bgg*150+bb*29)/256,ratio=(L+1)/(bl+1);
-      if(ratio>.45&&ratio<.97){const q=1/ratio;if(Math.abs(r*q-br)+Math.abs(g*q-bgg)+Math.abs(b*q-bb)<t*.6)f=false}
+    let dn=inPoly(x,y,poly)?0:9;
+    if(dn)for(const[A,B,r]of bones){const ux=B[0]-A[0],uy=B[1]-A[1];let t=((x-A[0])*ux+(y-A[1])*uy)/(ux*ux+uy*uy||1);t=t<0?0:t>1?1:t;const ex=A[0]+ux*t-x,ey=A[1]+uy*t-y,d=Math.sqrt(ex*ex+ey*ey)/r;if(d<dn){dn=d;if(d<.75)break}}
+    let on=dn<.78;
+    if(!on&&dn<1.5){
+      if(useSkin){const c=yc(x,y),zr=(c[0]-mr)/sr,zb=(c[1]-mb)/sb;on=zr*zr+zb*zb<7.5}
+      else on=dn<1.05;
     }
-    mask[i]=f?1:0;
-    if(!f){bg[k]+=(r-br)*.01;bg[k+1]+=(g-bgg)*.01;bg[k+2]+=(b-bb)*.01} // follow slow lighting drift
+    if(on)mask2[y*GW+x]=1;
   }
-  let F=0;mask2.fill(0);
-  for(let y=1;y<PH-1;y++)for(let x=1;x<PW-1;x++){
-    const i=y*PW+x;
-    const s=mask[i-PW-1]+mask[i-PW]+mask[i-PW+1]+mask[i-1]+mask[i]+mask[i+1]+mask[i+PW-1]+mask[i+PW]+mask[i+PW+1];
-    if(s>=5){mask2[i]=1;fgIdx[F++]=i}
+  // smooth the outline (majority filter inside the box)
+  mtmp.set(mask2);
+  for(let y=Math.max(1,y0);y<=Math.min(GH-2,y1);y++)for(let x=Math.max(1,x0);x<=Math.min(GW-2,x1);x++){
+    const i=y*GW+x,s=mtmp[i-GW-1]+mtmp[i-GW]+mtmp[i-GW+1]+mtmp[i-1]+mtmp[i]+mtmp[i+1]+mtmp[i+GW-1]+mtmp[i+GW]+mtmp[i+GW+1];
+    mask2[i]=s>=5?1:0;
   }
-  return F;
+  // brightness from the camera, edges a little brighter
+  for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
+    const i=y*GW+x;if(!mask2[i])continue;const j=i*4;
+    const l=(data[j]*77+data[j+1]*150+data[j+2]*29)>>8;
+    const edge=x===0||y===0||x===GW-1||y===GH-1||!mask2[i-1]||!mask2[i+1]||!mask2[i-GW]||!mask2[i+GW];
+    shade[i]=Math.min(255,(edge?150:105)+l*.55);
+  }
 }
 
 /* ---------- particles ---------- */
@@ -194,25 +184,23 @@ function plot(x,y,v){
   v=v>255?255:v|0;const c=0xff000000|v<<16|v<<8|v;let o=yi*W+xi;
   buf[o]=c;if(PS>1){buf[o+1]=c;buf[o+W]=c;buf[o+W+1]=c}
 }
-function updateParticles(F){
-  const active=Math.min(N,Math.round(F*1.7));
-  for(let i=0;i<N;i++){
-    if(i<active){
-      const j=fgIdx[(i*F/active)|0],cx=j%PW,cy=(j/PW)|0;
-      const[tx,ty]=toS((cx+.5+jx[i])/PW,(cy+.5+jy[i])/PH);
-      if(pa[i]<.04){const s=sc*10;px[i]=tx+(Math.random()-.5)*s;py[i]=ty+(Math.random()-.5)*s;vx[i]=vy[i]=0}
-      vx[i]=(vx[i]+(tx-px[i])*.2)*.62;vy[i]=(vy[i]+(ty-py[i])*.2)*.62;
-      pa[i]+=(1-pa[i])*.18;pb[i]=95+lum[j]*.7;
-    }else if(pa[i]>.01){
-      vx[i]=vx[i]*.95+(Math.random()-.5)*.7*DPR;vy[i]=vy[i]*.95+(Math.random()-.5)*.7*DPR-.05*DPR;
-      pa[i]*=.9;
+function particles(t){
+  const spread=G*9;
+  for(let i=0;i<GN;i++){
+    if(mask2[i]){
+      if(pa[i]<.05){const a=Math.random()*6.283,d=spread*(.4+Math.random());pox[i]=Math.cos(a)*d;poy[i]=Math.sin(a)*d;pvx[i]=pvy[i]=0}
+      pvx[i]=(pvx[i]-pox[i]*.3)*.55;pvy[i]=(pvy[i]-poy[i]*.3)*.55;
+      pa[i]+=(1-pa[i])*.4;
+    }else if(pa[i]>.02){
+      pvx[i]=pvx[i]*.9+(Math.random()-.5)*G*.5;pvy[i]=pvy[i]*.9+(Math.random()-.5)*G*.5-G*.06;
+      pa[i]*=.8;
     }else continue;
-    px[i]+=vx[i];py[i]+=vy[i];
+    pox[i]+=pvx[i];poy[i]+=pvy[i];
+    const x=(i%GW)*G+G/2+pjx[i]+pox[i],y=((i/GW)|0)*G+G/2+pjy[i]+poy[i];
+    plot(x,y,shade[i]*pa[i]*(.88+.12*Math.sin(t*7+i)));
   }
 }
-function drawParticles(){for(let i=0;i<N;i++){if(pa[i]>.02)plot(px[i],py[i],pb[i]*pa[i])}}
 
-/* ---------- ring ---------- */
 const ring={mix:0,target:0,finger:-1,sign:1,hold:[0,0,0,0],cool:0,worn:null,lostT:0};
 const TIPS=[8,12,16,20],MCP=[5,9,13,17],PIP=[6,10,14,18],SIZE=[1,1.05,.97,.82];
 function freePose(t){
@@ -251,94 +239,80 @@ function drawRing(p,front,t,occlude){
   }
 }
 
+
 /* ---------- main loop ---------- */
 function updateHand(){
-  if(!handRaw||!handNew)return;handNew=false;
-  const w=PW*sc,ns=handRaw.map(p=>{const[x,y]=toS(p.x,p.y);return V(x,y,-p.z*w)});
-  if(!hs)hs=ns;else for(let i=0;i<21;i++)hs[i]=lerpV(hs[i],ns[i],.6);
+  if(!handRaw)return;
+  const w=vw*sc,ns=handRaw.map(p=>{const[x,y]=toS(p.x,p.y);return V(x,y,-p.z*w)});
+  if(!hs)hs=ns;else for(let i=0;i<21;i++)hs[i]=lerpV(hs[i],ns[i],.75);
 }
 function frame(now){
   requestAnimationFrame(frame);
   const dt=Math.min(.05,(now-last)/1000);last=now;const t=(now-t0)/1000;
-  if(!video.videoWidth)return;
-  if(hands&&!handsBusy&&video.readyState>=2&&state!=='start'){handsBusy=true;hands.send({image:video}).catch(()=>{}).finally(()=>handsBusy=false)}
-
-  if(state!=='live'){ // preview: dim camera feed
-    ctx.setTransform(1,0,0,1,0,0);ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
-    const s2=Math.max(W/video.videoWidth,H/video.videoHeight),dw=video.videoWidth*s2,dh=video.videoHeight*s2;
-    if(mirror)ctx.setTransform(-1,0,0,1,W,0);
-    ctx.globalAlpha=.5;ctx.drawImage(video,(W-dw)/2,(H-dh)/2,dw,dh);ctx.globalAlpha=1;ctx.setTransform(1,0,0,1,0,0);
-    return;
+  if(state!=='live'||!vw)return;
+  if(hands&&!handsBusy&&video.readyState>=2){
+    handsBusy=true;pending=snapshot(); // remember exactly the frame being analysed
+    hands.send({image:video}).catch(()=>{}).finally(()=>handsBusy=false);
   }
-
   updateHand();
-  const handOk=hs&&now-handT<300;
-  const F=segment();
-  updateParticles(F);
+  const handOk=handRaw&&hs&&now-handT<300;
+  if(!handOk&&now-handT>300)mask2.fill(0);
 
-  // ring state
   const fp=freePose(t);
   ring.cool=Math.max(0,ring.cool-dt);
   if(ring.target===0&&handOk&&ring.cool===0&&ring.mix<.05){
     for(let f=0;f<4;f++){
       const tip=hs[TIPS[f]],dd=Math.hypot(tip.x-fp.c.x,tip.y-fp.c.y);
-      ring.hold[f]=dd<fp.S*.72?ring.hold[f]+1:0;
-      if(ring.hold[f]>=5){
+      ring.hold[f]=dd<fp.S*.75?ring.hold[f]+1:0;
+      if(ring.hold[f]>=4){
         ring.finger=f;ring.sign=1;ring.worn=null;
-        ring.sign=dot(wornPose(f).ey,fp.ey)<0?-1:1; // keep the stone on the side you see
+        {const w=wornPose(f).ey;ring.sign=Math.abs(w.z)>.35?(w.z<0?-1:1):(dot(w,fp.ey)<0?-1:1)} // stone faces the camera
         ring.target=1;ring.hold=[0,0,0,0];
         $('off').hidden=false;setMsg('','Ring on. Move your hand around.');break;
       }
     }
   }
   if(ring.target===1){
-    if(handOk){ring.worn=ring.worn?mixPose(ring.worn,wornPose(ring.finger),.55):wornPose(ring.finger);ring.lostT=0}
+    if(handOk){ring.worn=ring.worn?mixPose(ring.worn,wornPose(ring.finger),.7):wornPose(ring.finger);ring.lostT=0}
     else if((ring.lostT+=dt)>1.2)takeOff();
   }
   ring.mix+=(ring.target-ring.mix>0?1:-1)*Math.min(Math.abs(ring.target-ring.mix),dt*2.2);
   const e=ring.mix*ring.mix*(3-2*ring.mix);
   const pose=ring.worn&&e>0?mixPose(fp,ring.worn,e):fp;
-  const occ=e>.5;
 
   buf.fill(0xff000000);
-  drawRing(pose,false,t,occ);
-  drawParticles();
+  drawRing(pose,false,t,e>.5);
+  particles(t);
   drawRing(pose,true,t,false);
-  ctx.setTransform(1,0,0,1,0,0);ctx.putImageData(img,0,0);
-  // cheap glow
+  ctx.putImageData(img,0,0);
   gctx.clearRect(0,0,gc.width,gc.height);gctx.drawImage(cv,0,0,gc.width,gc.height);
-  ctx.globalCompositeOperation='lighter';ctx.globalAlpha=.45;ctx.imageSmoothingEnabled=true;
-  ctx.drawImage(gc,0,0,W,H);ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
+  ctx.globalCompositeOperation='lighter';ctx.globalAlpha=.22;ctx.drawImage(gc,0,0,W,H);
+  ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
 }
 function takeOff(){ring.target=0;ring.cool=1.5;$('off').hidden=true;setMsg('','Push a finger through the ring to put it on.')}
 
 /* ---------- UI ---------- */
 function setMsg(title,text){msg.innerHTML='';if(title){const b=document.createElement('b');b.textContent=title;msg.append(b)}msg.append(text||'')}
-function show(ids){for(const id of['start','cap','off','recap','flip'])$(id).hidden=!ids.includes(id)}
-
 $('start').onclick=async()=>{
   if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
-    setMsg('Camera blocked on this link','Your browser only offers camera access on https pages. Open this page from an https link (for example GitHub Pages or Netlify) and the permission popup will appear.');
-    return;
+    setMsg('Camera blocked on this link','Your browser only offers camera access on https pages. Open this page from an https link.');return;
   }
   try{
     setMsg('Asking for camera access…','Tap Allow in the popup.');await startCamera();
-    state='preview';show(['cap','flip']);
-    setMsg('Show it the empty scene','Prop the camera somewhere steady, step out of view, then tap Capture background.');
-    setMsg('Loading hand tracking…','Prop the camera somewhere steady.');
+    $('start').hidden=true;
+    setMsg('Loading hand tracking…','This takes a few seconds the first time.');
     await initHands();
-    if(state==='preview')setMsg('Show it the empty scene','Prop the camera somewhere steady, step out of view, then tap Capture background.');
+    state='live';$('flip').hidden=false;
+    setMsg('','Hold your hand in front of the camera. Push a finger through the ring to put it on.');
   }catch(err){
     console.error(err);
-    if(err&&err.name==='NotAllowedError')setMsg('Camera access was blocked','Tap the icon left of the address bar, choose Permissions, turn Camera on, then reload the page.');
+    if(err&&err.name==='NotAllowedError')setMsg('Camera access was blocked','Tap the icon left of the address bar, choose Permissions, turn Camera on, then reload.');
     else if(err&&err.name==='NotFoundError')setMsg('No camera found','Connect a camera and reload.');
-    else setMsg('Camera unavailable','Close other apps using the camera, then reload.');
+    else setMsg('Something went wrong','Check your connection and reload the page.');
   }
 };
-$('cap').onclick=captureBackground;
-$('recap').onclick=captureBackground;
 $('off').onclick=takeOff;
-$('flip').onclick=async()=>{facing=facing==='user'?'environment':'user';const wasLive=state==='live';await startCamera();hs=null;if(wasLive)captureBackground()};
+$('flip').onclick=async()=>{facing=facing==='user'?'environment':'user';hs=null;handRaw=null;mask2.fill(0);await startCamera()};
 requestAnimationFrame(frame);
 }
 </script>
