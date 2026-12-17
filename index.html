@@ -367,7 +367,7 @@ function walkPose(p){
     th1:.42*s,ph1:.42*s-.15-.45*Math.max(0,-c),th2:-.42*s,ph2:-.42*s-.15-.45*Math.max(0,c),
     a1:-.35*s,b1:-.35*s+.35,a2:.35*s,b2:.35*s+.35,tgt:null,tw:0};
 }
-const KNEEL={hx:0,hy:.27,torso:.12,bow:.12,th1:1.45,ph1:.05,th2:-.15,ph2:-1.57,a1:.25,b1:.7,a2:.95,b2:1.5,tgt:null,tw:0};
+const KNEEL={hx:0,hy:.27,torso:.05,bow:-.05,th1:1.45,ph1:.05,th2:-.15,ph2:-1.57,a1:.25,b1:.7,a2:.95,b2:1.5,tgt:null,tw:0};
 function lerpP(a,b,t){const o={};for(const k in a)o[k]=typeof a[k]==='number'?a[k]+(b[k]-a[k])*t:(t<.5?a[k]:b[k]);return o}
 function ik(S,T,a,b){
   const dx=T[0]-S[0],dy=T[1]-S[1];let d=Math.hypot(dx,dy);d=Math.min(Math.max(d,1e-3),a+b-1e-3);
@@ -376,7 +376,7 @@ function ik(S,T,a,b){
   return[e,[e[0]+b*ux/ul,e[1]+b*uy/ul]];
 }
 function joints(P){
-  const hip=[P.hx,P.hy],neck=ad(hip,upv(P.torso),.3),head=ad(neck,upv(P.torso+P.bow),.1),sh=ad(neck,upv(P.torso),-.035);
+  const hip=[P.hx,P.hy],neck=ad(hip,upv(P.torso),.3),head=ad(neck,upv(P.torso+P.bow),.115),sh=ad(neck,upv(P.torso),-.035);
   const leg=(th,ph)=>{const k=ad(hip,dirv(th),KN.thigh),a=ad(k,dirv(ph),KN.shin);return[k,a,ad(a,dirv(ph+1.57),.085)]};
   const[k1,a1,t1]=leg(P.th1,P.ph1),[k2,a2,t2]=leg(P.th2,P.ph2);
   let e1=ad(sh,dirv(P.a1),KN.up),w1=ad(e1,dirv(P.b1),KN.fore);
@@ -386,8 +386,8 @@ function joints(P){
 }
 // rasterise onto the particle grid
 const KL=nrm(V(-.45,-.6,.66));
-function kset(i,v){km[i]=1;if(!mask2[i])shade[i]=v>255?255:v}
-function lit(nx,ny,nz,base){const l=Math.max(0,nx*KL.x+ny*KL.y+nz*KL.z);return l>.96?255:base*(95+160*l)}
+function kset(i,v){km[i]=1;if(((i*2654435761+knight.tw*97)>>>0)%151===0)v=255;if(!mask2[i])shade[i]=v>255?255:v} // occasional twinkle
+function lit(nx,ny,nz,base){const l=Math.max(0,nx*KL.x+ny*KL.y+nz*KL.z);return l>.95?255:base*(135+120*l)}
 function kcap(A,B,r,base,carve){
   const x0=Math.max(0,(Math.min(A[0],B[0])-r)/G|0),x1=Math.min(GW-1,(Math.max(A[0],B[0])+r)/G|0);
   const y0=Math.max(0,(Math.min(A[1],B[1])-r)/G|0),y1=Math.min(GH-1,(Math.max(A[1],B[1])+r)/G|0);
@@ -412,13 +412,13 @@ function kell(C,rx,ry,base,carve){
 function drawKnight(P,t){
   km.fill(0);
   const J=joints(P),h=knight.h,d=knight.dir,S=p=>[knight.x+d*p[0]*h,knight.gy-p[1]*h],R=r=>r*h;
-  const far=.72;
+  const far=.84;
   // far limbs
   kcap(S(J.hip),S(J.k2),R(.05),far);kcap(S(J.k2),S(J.a2),R(.045),far);kcap(S(J.a2),S(J.t2),R(.038),far);
   kcap(S(J.sh),S(J.e2),R(.037),far);kcap(S(J.e2),S(J.w2),R(.033),far);kell(S(J.w2),R(.032),R(.032),far);
   // cape
   const sway=Math.sin(t*2.2)*.03,back=[-1,0];
-  for(let i=0;i<4;i++){const a=ad(J.neck,back,.03+i*.025),b=[J.hip[0]-.1-i*.035-sway*(i+1),Math.max(.02,J.hip[1]-.22+i*.02)];kcap(S(a),S(b),R(.038),.55)}
+  for(let i=0;i<4;i++){const a=ad(J.neck,back,.03+i*.025),b=[J.hip[0]-.1-i*.035-sway*(i+1),Math.max(.02,J.hip[1]-.22+i*.02)];kcap(S(a),S(b),R(.04),.78)}
   // scabbard + hilt
   const hs=ad(J.hip,[-.02,.02],1),he=[J.hip[0]-.24,J.hip[1]-.14];kcap(S(hs),S(he),R(.014),.85);kcap(S(ad(hs,[.03,.04],1)),S(ad(hs,[-.03,-.04],1)),R(.012),.95);
   // body
@@ -426,13 +426,14 @@ function drawKnight(P,t){
   kcap(S(ad(J.hip,upv(P.torso),.06)),S(ad(J.neck,upv(P.torso),-.04)),R(.095),.95); // breastplate
   kcap(S(ad(J.hip,[-.08,.01],1)),S(ad(J.hip,[.08,.01],1)),R(.018),.5); // belt
   kell(S(J.sh),R(.06),R(.05),1);                                   // pauldron
-  // helmet, visor slit, plume
-  const hc=J.head;kell(S(hc),R(.072),R(.088),1);
-  const vf=upv(P.torso+P.bow),vr=[vf[1],-vf[0]];
-  kcap(S(ad(ad(hc,vf,.008),vr,.015)),S(ad(ad(hc,vf,.008),vr,.09)),R(.013),0,true);
-  kcap(S(ad(ad(hc,vf,-.03),vr,.035)),S(ad(ad(hc,vf,-.03),vr,.08)),R(.006),0,true);
-  for(let i=0;i<8;i++){const top=ad(hc,vf,.09),p=[top[0]-.04*i-Math.sin(t*3+i*.6)*.01*i,top[1]+.03*i-.008*i*i];kell(S(p),R(.042-.003*i),R(.034-.0025*i),1.05)}
-  kcap(S(ad(hc,vf,.09)),S(ad(ad(hc,vf,-.02),vr,.06)),R(.012),1.1); // crest ridge
+  // friendly open helmet: dome, raised visor, fluffy plume; the face is drawn finely afterwards
+  const hc=J.head,vf=upv(P.torso+P.bow),vr=[vf[1],-vf[0]];
+  for(let i=0;i<9;i++){const top=ad(hc,vf,.1),p=[top[0]-.038*i-Math.sin(t*3+i*.6)*.012*i,top[1]+.035*i-.009*i*i];kell(S(p),R(.05-.003*i),R(.042-.0025*i),1.1)}
+  kell(S(hc),R(.1),R(.104),1.08);
+  kcap(S(ad(ad(hc,vf,.075),vr,-.07)),S(ad(ad(hc,vf,.085),vr,.085)),R(.018),1.2);   // raised visor
+  const fc=ad(ad(hc,vf,-.014),vr,.03);
+  kell(S(fc),R(.074),R(.07),0,true);                                         // open face
+  knight.face={c:S(fc),rx:R(.074),ry:R(.07),fr:[d*vr[0],-vr[1]],fu:[d*vf[0],-vf[1]]};
   // near leg and ring arm
   kcap(S(J.hip),S(J.k1),R(.052),1);kcap(S(J.k1),S(J.a1),R(.046),1);kcap(S(J.a1),S(J.t1),R(.04),.95);kell(S(J.k1),R(.04),R(.04),1);
   kcap(S(J.sh),S(J.e1),R(.039),1);kcap(S(J.e1),S(J.w1),R(.035),1);kell(S(J.e1),R(.03),R(.03),1);kell(S(J.w1),R(.034),R(.034),1);
@@ -453,7 +454,7 @@ function placeKnight(h){
 }
 function knightStart(){
   if(state!=='live')return;
-  knight.on=true;knight.sparked=false;knight.spark=0;knight.flySet=false;knight.turned=false;knight.phase='wait';knight.kt=0;knight.ready=0;knight.lost=0;knight.label=null;knight.age=0;
+  knight.on=true;knight.sparked=false;knight.spark=0;knight.flySet=false;knight.turned=false;knight.waved=false;knight.face=null;knight.phase='wait';knight.kt=0;knight.ready=0;knight.lost=0;knight.label=null;knight.age=0;
   ring.mode='knight';ring.hand=null;
   $('help').hidden=true;$('off').hidden=false;
   setMsg('Calling your knight…','Hold your hand out in view, fingers spread, and keep it there.');
@@ -484,8 +485,9 @@ function knightUpdate(dt,now,t){
   const raise=()=>{const l=toS2L([K.p0.x,K.p0.y]);return[Math.min(.36,Math.max(.12,l[0])),Math.min(.85,Math.max(.45,l[1]))]};
   if(K.phase==='walk'){
     const dur=2.2,u=Math.min(1,K.kt/dur);K.x=K.startX+(K.gx-K.startX)*(1-(1-u)*(1-u));
-    P=walkPose(K.kt*7.5);if(u>=1){K.phase='kneel';K.kt=0}
+    P=walkPose(K.kt*7.5);if(u>=1){K.phase='greet';K.kt=0;setMsg('','Hello there! A knight at your service.')}
   }else{K.x+=(K.gx-K.x)*.07}
+  if(K.phase==='greet'){const w=ease(K.kt/.3)*(1-ease((K.kt-1.1)/.3));P=Object.assign(walkPose(0),{tgt:[.14+.07*Math.sin(K.kt*13),1.02],tw:w,bow:-.08});if(K.kt>=1.4){K.phase='kneel';K.kt=0}}
   if(K.phase==='kneel'){P=lerpP(walkPose(0),KNEEL,ease(K.kt/.7));if(K.kt>=.7){K.phase='draw';K.kt=0;setMsg('','The knight kneels before you…')}}
   if(K.phase==='draw'){
     P=Object.assign({},KNEEL);const pouch=[.07,.25];
@@ -499,9 +501,11 @@ function knightUpdate(dt,now,t){
   if(K.phase==='leave'){
     const u=K.kt;
     if(u<.6)P=lerpP(KNEEL,walkPose(0),ease(u/.6));
-    else{if(!K.turned){K.turned=true;K.dir=-K.dir}P=walkPose((u-.6)*7.5);K.gx=K.x+K.dir*K.h*.9*(u-.6)*3}
-    if(u>2.6||K.x<-K.h||K.x>W+K.h){K.turned=false;knightStop();return}
+    else if(u<1.6){P=Object.assign(walkPose(0),{tgt:[.14+.07*Math.sin(u*13),1.02],tw:ease((u-.6)/.25)*(1-ease((u-1.35)/.25)),bow:-.08});if(!K.waved){K.waved=true;setMsg('','The ring is yours! Your knight waves goodbye.')}}
+    else{if(!K.turned){K.turned=true;K.dir=-K.dir}P=walkPose((u-1.6)*7.5);K.gx=K.x+K.dir*K.h*.9*(u-1.6)*3}
+    if(u>3.6||K.x<-K.h||K.x>W+K.h){K.turned=false;knightStop();return}
   }
+  K.tw=(t*4)|0;
   const out=drawKnight(P,t);
   // the ring
   const hk=hh?hh.k:K.h*.1,small=hk*.52*SIZE[2];
@@ -525,6 +529,27 @@ function knightUpdate(dt,now,t){
   }
   K.ringOn=ringOn||K.phase==='fly'||K.phase==='slide'||K.phase==='bow'||K.phase==='leave';
   K.small=small;if(K.spark>0)K.spark=Math.max(0,K.spark-dt*1.6);
+}
+function knightFace(t){
+  const K=knight,F=K.face;if(!K.on||!F||K.phase==='wait')return;
+  const al=Math.min(1,K.age/.9);if(al<.05)return;
+  const{c,rx,ry,fr,fu}=F,pt=(a,b)=>[c[0]+fr[0]*a*rx+fu[0]*b*ry,c[1]+fr[1]*a*rx+fu[1]*b*ry];
+  const st=PS+1;
+  // skin: fine bright dots
+  const R2=Math.max(rx,ry)+2;
+  for(let y=-R2;y<=R2;y+=st)for(let x=-R2;x<=R2;x+=st){
+    const a=(x*fr[0]+y*fr[1])/rx,b=(x*fu[0]+y*fu[1])/ry,d=a*a+b*b;if(d>1)continue;
+    let v=228;const ck1=(a-.62)**2+(b+.18)**2,ck2=(a+.2)**2+(b+.18)**2;if(ck1<.03||ck2<.025)v=180; // rosy cheeks
+    plot(c[0]+x,c[1]+y,v*al);
+  }
+  const dot=(a,b,r,v)=>{const[px,py]=pt(a,b),rr=r*rx;for(let y=-rr;y<=rr;y+=1)for(let x=-rr;x<=rr;x+=1)if(x*x+y*y<=rr*rr)plot(px+x,py+y,v)};
+  const blink=(t%3.4)<.13;
+  for(const[ea,er]of[[.52,.12],[.02,.105]]){
+    if(blink){for(let a=-er;a<=er;a+=.02)dot(ea+a,.12,.025,0)}
+    else{dot(ea,.12,er,0);dot(ea-er*.35,.12+er*.55,er*.32,255*al)}           // eye + sparkle
+    for(let a=-1;a<=1;a+=.15)dot(ea+a*er*1.1,.42+.12*(1-a*a),.028,0);       // raised brow
+  }
+  for(let a=-1;a<=1;a+=.06){const ang=Math.PI*(1.15+.7*(a+1)/2);dot(.3+Math.cos(ang)*.34,-.2+Math.sin(ang)*.3,.035,0)} // smile
 }
 function knightFx(t){ // sparkle burst when the ring appears
   const K=knight;if(!K.on||!(K.spark>0))return;
@@ -625,6 +650,7 @@ function frame(now){
   buf.fill(0xff000000);
   particles(t);
   if(!(knight.on&&ring.mode==='knight'&&!knight.ringOn))drawRing(ring.disp,t);
+  knightFace(t);
   knightFx(t);
   ctx.putImageData(img,0,0);
   gctx.clearRect(0,0,gc.width,gc.height);gctx.drawImage(cv,0,0,gc.width,gc.height);
